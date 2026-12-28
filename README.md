@@ -1,5 +1,5 @@
 # Nova
-NOVA Launcher is an independent Linux desktop app for managing Minecraft Java Edition. It works with Prism Launcher to organize profiles, versions and mod loaders, and helps users discover and manage mods, modpacks, shaders, resource packs and datapacks through Modrinth and, with approved access, CurseForge.
+NOVA Launcher is an independent Linux desktop app for managing Minecraft Java Edition. It works with Prism Launcher to organize profiles, versions and mod loaders, and helps users discover and manage mods, modpacks, shaders, resource packs and datapacks through Modrinth.
 
 # NOVA Launcher
 
@@ -13,7 +13,7 @@ NOVA Launcher is an independent Linux desktop app for managing Minecraft Java Ed
 
 NOVA Launcher is an independent desktop application for Linux that aims to provide a centralized environment for managing Minecraft Java Edition installations, profiles and community content.
 
-The project combines a native Rust backend with a React and TypeScript frontend, powered by Tauri 2. Its primary objective is to simplify Minecraft instance management and provide a foundation for integrating content providers such as Modrinth and CurseForge.
+The project combines a native Rust backend with a React and TypeScript frontend, powered by Tauri 2. Its primary objective is to simplify Minecraft instance management and provide a foundation for integrating content through Modrinth.
 
 ---
 
@@ -116,9 +116,7 @@ Intended functionality:
 - Mod dependency handling.
 - Modpack installation.
 
-**CurseForge**
 
-Planned integration through the official CurseForge API.
 
 Access depends on API approval and compliance with the applicable developer terms.
 
@@ -159,7 +157,6 @@ NOVA Launcher
 └── External Services
     ├── Prism Launcher
     ├── Modrinth API
-    ├── CurseForge API
     ├── Fabric API
     ├── Quilt API
     └── Mojang Version Manifest
@@ -277,7 +274,6 @@ NOVA is designed to integrate with established Minecraft content platforms.
 | Provider | Integration |
 |---|---|
 | Modrinth | API integration |
-| CurseForge | API access required |
 | Mojang | Minecraft version metadata |
 | Fabric | Loader metadata |
 | Quilt | Loader metadata |
@@ -285,7 +281,6 @@ NOVA is designed to integrate with established Minecraft content platforms.
 Official services:
 
 - https://modrinth.com/
-- https://www.curseforge.com/minecraft
 - https://fabricmc.net/
 - https://quiltmc.org/
 
@@ -307,7 +302,6 @@ NOVA aims to implement:
 - Local storage of API credentials.
 - No committed API secrets or private credentials.
 
-CurseForge API credentials must be obtained through the official authorization process.
 
 ---
 
@@ -345,7 +339,7 @@ The license applies to the original NOVA source code. Third-party dependencies a
 
 NOVA Launcher is an independent open-source project.
 
-It is not affiliated with, endorsed by or officially connected to Mojang Studios, Microsoft, Prism Launcher, Modrinth, CurseForge or Overwolf.
+It is not affiliated with, endorsed by or officially connected to Mojang Studios, Microsoft, Prism Launcher, Modrinth.
 
 Minecraft is a trademark of Mojang Studios. All third-party trademarks and content belong to their respective owners.
 
@@ -357,10 +351,10 @@ Minecraft is a trademark of Mojang Studios. All third-party trademarks and conte
 |---|---|
 | Project | NOVA Launcher |
 | Developer | KonstantJulian |
-| Current Version | 0.9.0 |
+| Current Version | 1.0.0 (unreleased) |
 | Primary Platform | Linux |
 | License | MIT |
-| Development Status | Early Development |
+| Development Status | Release Preparation |
 | Repository | [GitHub](https://github.com/KonstantJulian/nova) |
 
 **NOVA Launcher — Engineered for a better Minecraft management experience.**

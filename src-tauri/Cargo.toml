@@ -1,7 +1,10 @@
 [package]
 name = "nova"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
+license = "MIT"
+homepage = "https://github.com/KonstantJulian/Nova"
+description = "Minecraft profile and Modrinth content manager for Prism Launcher."
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "NOVA Launcher",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "identifier": "com.nova.launcher",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -31,6 +31,10 @@
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png"
-    ]
+    ],
+    "shortDescription": "Minecraft profile and Modrinth content manager for Prism Launcher.",
+    "license": "MIT",
+    "licenseFile": "../LICENSE",
+    "homepage": "https://github.com/KonstantJulian/Nova"
   }
 }

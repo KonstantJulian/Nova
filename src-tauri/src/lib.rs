@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -9,7 +9,6 @@ use zip::ZipArchive;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, Clone, Serialize)]
 struct PrismInstance { id: String, name: String }
@@ -455,11 +454,13 @@ fn download_modrinth_file(version: &Value, mods_dir: &Path) -> Result<String, St
 }
 struct ModrinthInstallContext {
     mods_dir: PathBuf,
+    instance_id: String,
     game_version: String,
     loader: String,
     seen_projects: HashSet<String>,
     seen_versions: HashSet<String>,
     installed: Vec<String>,
+    tracked: Vec<NovaTrackedMod>,
 }
 
 fn install_modrinth_version(version: Value, ctx: &mut ModrinthInstallContext, depth: usize) -> Result<(), String> {
@@ -483,6 +484,7 @@ fn install_modrinth_version(version: Value, ctx: &mut ModrinthInstallContext, de
         }
     }
     let outcome = download_modrinth_file(&version, &ctx.mods_dir)?;
+    nova_record_version(ctx, &version, &outcome);
     ctx.installed.push(outcome);
     Ok(())
 }
@@ -504,13 +506,18 @@ fn install_modrinth_mod(instance_id: String, project_id: String) -> Result<Strin
     let mods_dir = mods_dir_for(&instance);
     let mut context = ModrinthInstallContext {
         mods_dir,
+        instance_id: instance_id.clone(),
         game_version: game_version.clone(),
         loader: loader.clone(),
         seen_projects: HashSet::new(),
         seen_versions: HashSet::new(),
         installed: Vec::new(),
+        tracked: Vec::new(),
     };
     install_modrinth_project(&project_id, &mut context, 0)?;
+    if let Err(error) = nova_merge_tracked_mods(&context.tracked) {
+        append_log("WARN", &format!("Installed {project_id}, but update tracking could not be saved: {error}"));
+    }
     append_log("INFO", &format!("Installed Modrinth project {project_id} into {instance_id} ({game_version}, {loader})"));
     let file_count = context.installed.len();
     Ok(format!("Installed {file_count} mod/dependency file(s) into the selected profile. Switch to Installed to review them."))
@@ -602,502 +609,6 @@ fn search_modrinth_catalog(instance_id: String, query: String, content_type: Str
 }
 
 
-// NOVA 0.8 — CurseForge uses its official API. A key must be obtained/approved by CurseForge.
-fn curseforge_key_path() -> Result<PathBuf, String> {
-    Ok(home_dir()?.join(".config/nova/curseforge_api_key"))
-}
-
-fn read_curseforge_api_key() -> Result<String, String> {
-    let path = curseforge_key_path()?;
-    let key = fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "CurseForge API access is not configured. Add an approved API key in NOVA Settings → CurseForge.".to_string()
-        } else { format!("Could not read the local CurseForge key: {e}") }
-    })?;
-    let key = key.trim().to_string();
-    if key.len() < 16 || key.len() > 512 || key.chars().any(|c| c.is_control()) {
-        return Err("The stored CurseForge API key is invalid. Replace it in NOVA Settings.".into());
-    }
-    Ok(key)
-}
-
-#[tauri::command]
-fn get_curseforge_api_key_status() -> Result<bool, String> {
-    let path = curseforge_key_path()?;
-    if !path.is_file() { return Ok(false); }
-    let key = fs::read_to_string(path).unwrap_or_default();
-    Ok(key.trim().len() >= 16)
-}
-
-#[tauri::command]
-fn save_curseforge_api_key(api_key: String) -> Result<String, String> {
-    let key = api_key.trim();
-    if key.len() < 16 || key.len() > 512 || key.chars().any(|c| c.is_control()) {
-        return Err("The API key format is invalid. Paste the approved key without spaces or line breaks.".into());
-    }
-    let path = curseforge_key_path()?;
-    let parent = path.parent().ok_or_else(|| "Could not determine NOVA config folder.".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("Could not create NOVA config folder: {e}"))?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| format!("Could not secure NOVA config folder: {e}"))?;
-    let temporary = parent.join(format!(".curseforge_api_key.{}.tmp", std::process::id()));
-    fs::write(&temporary, key).map_err(|e| format!("Could not write CurseForge key: {e}"))?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).map_err(|e| format!("Could not secure CurseForge key: {e}"))?;
-    fs::rename(&temporary, &path).map_err(|e| { let _ = fs::remove_file(&temporary); format!("Could not save CurseForge key: {e}") })?;
-    append_log("INFO", "Saved CurseForge API key to the local protected NOVA config (secret omitted)");
-    Ok("CurseForge API key saved locally with owner-only permissions. NOVA will validate it on the next search.".into())
-}
-
-fn curl_config_escape(value: &str) -> String { value.replace('\\', "\\\\").replace('"', "\\\"") }
-
-fn curseforge_request(path: &str, params: &[(&str, String)]) -> Result<Value, String> {
-    if !path.starts_with('/') || path.contains("..") || path.chars().any(|c| matches!(c, '\r' | '\n')) { return Err("Invalid CurseForge API path.".into()); }
-    let key = read_curseforge_api_key()?;
-    let url = format!("https://api.curseforge.com/v1{path}");
-    let mut command = Command::new("curl");
-    command.args(["--fail", "--silent", "--show-error", "--location", "--connect-timeout", "10", "--max-time", "50", "--proto", "=https", "--proto-redir", "=https", "--user-agent", "NOVA/0.9.0 (desktop Minecraft content manager)", "--get"]);
-    for (name, value) in params { command.arg("--data-urlencode").arg(format!("{name}={value}")); }
-    command.arg("--config").arg("-").arg(&url);
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-        .map_err(|e| format!("Could not start CurseForge request: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let escaped = curl_config_escape(&key);
-        stdin.write_all(format!("header = \"Accept: application/json\"\nheader = \"x-api-key: {escaped}\"\n").as_bytes())
-            .map_err(|e| format!("Could not pass CurseForge authentication securely: {e}"))?;
-    }
-    let output = child.wait_with_output().map_err(|e| format!("Could not read CurseForge response: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let low = stderr.to_ascii_lowercase();
-        if low.contains("401") || low.contains("unauthorized") { return Err("CurseForge rejected the API key (401). Check that the key is approved for third-party launcher access.".into()); }
-        if low.contains("403") || low.contains("forbidden") { return Err("CurseForge denied this API request (403). The key may not have the required third-party access.".into()); }
-        return Err(format!("CurseForge request failed: {}", stderr.trim()));
-    }
-    let json: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("Could not parse CurseForge response: {e}"))?;
-    if !json["data"].is_array() && json["data"].is_null() {
-        let message = json["message"].as_str().unwrap_or("unknown API response");
-        return Err(format!("CurseForge returned no data: {message}"));
-    }
-    Ok(json)
-}
-
-fn curseforge_class_and_category(content_type: &str) -> Result<(i64, Option<i64>), String> {
-    let response = curseforge_request("/categories", &[("gameId", "432".to_string())])?;
-    let list = response["data"].as_array().ok_or_else(|| "CurseForge category list is unavailable.".to_string())?;
-    let norm = |v: &Value| format!("{} {}", v["slug"].as_str().unwrap_or_default().to_ascii_lowercase(), v["name"].as_str().unwrap_or_default().to_ascii_lowercase());
-    let match_category = |text: &str| -> bool {
-        let aliases: &[&str] = match content_type {
-            "mod" => &["mc-mods", "minecraft-mods"],
-            "modpack" => &["modpacks", "mod-packs"],
-            "world" => &["worlds", "world"],
-            "resourcepack" => &["texture-packs", "resource-packs", "resourcepacks", "texture packs"],
-            "shader" => &["shaders", "shader-packs", "shader packs"],
-            "datapack" => &["data-packs", "datapacks", "data packs"],
-            _ => &[],
-        };
-        aliases.iter().any(|alias| text.contains(alias))
-            || (content_type == "mod" && (text.ends_with(" mods") || text.starts_with("mods ")))
-            || (content_type == "modpack" && text.contains("modpack"))
-            || (content_type == "world" && text.ends_with(" worlds"))
-            || (content_type == "shader" && text.contains("shader"))
-            || (content_type == "resourcepack" && (text.contains("texture pack") || text.contains("resource pack")))
-            || (content_type == "datapack" && text.contains("data pack"))
-    };
-    // Prefer a top-level class for the content type; otherwise use the matching subcategory plus its class ID.
-    if let Some(class) = list.iter().find(|c| c["isClass"].as_bool() == Some(true) && match_category(&norm(c))) {
-        let id = class["id"].as_i64().or_else(|| class["classId"].as_i64()).ok_or_else(|| "CurseForge class has no numeric ID.".to_string())?;
-        return Ok((id, None));
-    }
-    if let Some(category) = list.iter().find(|c| c["isClass"].as_bool() != Some(true) && match_category(&norm(c))) {
-        let class_id = category["classId"].as_i64().or_else(|| category["parentCategoryId"].as_i64()).ok_or_else(|| "CurseForge category has no parent class ID.".to_string())?;
-        let category_id = category["id"].as_i64().ok_or_else(|| "CurseForge category has no numeric ID.".to_string())?;
-        return Ok((class_id, Some(category_id)));
-    }
-    Err(format!("CurseForge does not expose a matching '{}' category for Minecraft through this API key.", content_type))
-}
-
-fn curseforge_loader_type(loader: &str) -> &'static str {
-    match loader { "forge" => "1", "fabric" => "4", "quilt" => "5", "neoforge" => "6", _ => "0" }
-}
-
-#[tauri::command]
-fn search_curseforge_catalog(instance_id: String, query: String, content_type: String) -> Result<Vec<CatalogHit>, String> {
-    if !valid_content_type(&content_type) { return Err("Unsupported CurseForge category.".into()); }
-    let (game_version, loader) = instance_game_details(&instance_id)?;
-    if content_type == "mod" && loader == "vanilla" { return Err("Mods require Fabric, Forge, NeoForge or Quilt. This selected profile is Vanilla.".into()); }
-    let q = query.trim();
-    if q.len() > 100 { return Err("Search text is too long (maximum 100 characters).".into()); }
-    let (class_id, category_id) = curseforge_class_and_category(&content_type)?;
-    let mut params = vec![
-        ("gameId", "432".to_string()), ("classId", class_id.to_string()),
-        ("sortField", "2".to_string()), ("sortOrder", "desc".to_string()),
-        ("pageSize", "24".to_string()), ("index", "0".to_string()),
-    ];
-    if let Some(category) = category_id { params.push(("categoryId", category.to_string())); }
-    if content_type == "mod" {
-        params.push(("gameVersion", game_version.clone()));
-        params.push(("modLoaderType", curseforge_loader_type(&loader).to_string()));
-    } else if matches!(content_type.as_str(), "shader" | "resourcepack" | "datapack" | "world" | "modpack") {
-        params.push(("gameVersion", game_version.clone()));
-    }
-    if !q.is_empty() { params.push(("searchFilter", q.to_string())); }
-    let response = curseforge_request("/mods/search", &params)?;
-    let list = response["data"].as_array().ok_or_else(|| "CurseForge returned no search results.".to_string())?;
-    let mut result = Vec::new();
-    for item in list {
-        let Some(id) = item["id"].as_i64() else { continue; };
-        let Some(title) = item["name"].as_str() else { continue; };
-        let author = item["authors"].as_array().and_then(|a| a.first()).and_then(|a| a["name"].as_str()).unwrap_or("CurseForge author");
-        result.push(CatalogHit {
-            project_id: id.to_string(),
-            slug: item["slug"].as_str().unwrap_or_default().to_string(),
-            title: title.to_string(),
-            description: item["summary"].as_str().unwrap_or_default().to_string(),
-            author: author.to_string(),
-            downloads: item["downloadCount"].as_u64().unwrap_or(0),
-            icon_url: item["logo"]["thumbnailUrl"].as_str().unwrap_or_default().to_string(),
-        });
-    }
-    append_log("INFO", &format!("Searched CurseForge {content_type} catalogue for Minecraft {game_version} ({loader})"));
-    Ok(result)
-}
-
-fn valid_curseforge_download_url(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once("://") else { return false; };
-    if !scheme.eq_ignore_ascii_case("https") { return false; }
-    let authority = rest.split('/').next().unwrap_or_default().to_ascii_lowercase();
-    !authority.is_empty() && !authority.contains('@') && !authority.contains(':')
-        && (authority == "edge.forgecdn.net" || authority.ends_with(".forgecdn.net") || authority.ends_with(".curseforge.com"))
-}
-
-fn download_curseforge_file(url: &str, destination: &Path, expected_size: Option<u64>, expected_sha1: Option<&str>) -> Result<(), String> {
-    if !valid_curseforge_download_url(url) { return Err("CurseForge file URL was rejected because it is not an allowed HTTPS CurseForge CDN host.".into()); }
-    if let Some(parent) = destination.parent() { fs::create_dir_all(parent).map_err(|e| format!("Could not create install folder: {e}"))?; }
-    if destination.exists() {
-        if verify_file(destination, expected_size, expected_sha1, None).is_ok() { return Ok(()); }
-        return Err(format!("A different file named '{}' already exists. It was left untouched.", destination.file_name().and_then(|n| n.to_str()).unwrap_or("download")));
-    }
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let file_name = destination.file_name().and_then(|n| n.to_str()).unwrap_or("download");
-    let temporary = destination.with_file_name(format!(".{file_name}.{}.{}.part", std::process::id(), nonce));
-    let max_bytes = expected_size.filter(|size| *size > 0).unwrap_or(2 * 1024 * 1024 * 1024).min(2 * 1024 * 1024 * 1024);
-    let output = Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location", "--retry", "2", "--connect-timeout", "12", "--max-time", "300", "--max-filesize"])
-        .arg(max_bytes.to_string())
-        .args(["--proto", "=https", "--proto-redir", "=https", "--user-agent", "NOVA/0.9.0 (CurseForge client)", "--output"])
-        .arg(&temporary).args(["--write-out", "\nNOVA_EFFECTIVE_URL:%{url_effective}"]).arg(url).output()
-        .map_err(|e| format!("Could not start CurseForge download: {e}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("CurseForge CDN download failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
-    }
-    let final_url = String::from_utf8_lossy(&output.stdout);
-    let final_url = final_url.rsplit("NOVA_EFFECTIVE_URL:").next().unwrap_or_default().trim();
-    if !valid_curseforge_download_url(final_url) {
-        let _ = fs::remove_file(&temporary);
-        return Err("CurseForge download blocked: final redirect target is not an approved HTTPS CurseForge CDN host.".into());
-    }
-    if let Err(error) = verify_file(&temporary, expected_size, expected_sha1, None) { let _ = fs::remove_file(&temporary); return Err(error); }
-    fs::rename(&temporary, destination).map_err(|e| { let _ = fs::remove_file(&temporary); format!("Could not finalize CurseForge file: {e}") })?;
-    Ok(())
-}
-
-fn curseforge_file_download_info(mod_id: u32, file: &Value) -> Result<(String, String, Option<u64>, Option<String>), String> {
-    let file_name = file["fileName"].as_str().ok_or_else(|| "CurseForge file has no filename.".to_string())?.to_string();
-    if file_name.chars().any(|c| matches!(c, '/' | '\\' | '\n' | '\r' | '\0')) || file_name == "." || file_name == ".." {
-        return Err("CurseForge returned an unsafe filename; the download was blocked.".into());
-    }
-    let mut url = file["downloadUrl"].as_str().unwrap_or_default().to_string();
-    if url.is_empty() {
-        let file_id = file["id"].as_i64().ok_or_else(|| "CurseForge file has no numeric file ID.".to_string())?;
-        let response = curseforge_request(&format!("/mods/{mod_id}/files/{file_id}/download-url"), &[])?;
-        url = response["data"].as_str().unwrap_or_default().to_string();
-    }
-    if !valid_curseforge_download_url(&url) { return Err("CurseForge did not return an allowed HTTPS file URL.".into()); }
-    let size = file["fileLength"].as_u64();
-    let sha1 = file["hashes"].as_array().and_then(|a| a.iter().find(|h| h["algo"].as_i64() == Some(1))).and_then(|h| h["value"].as_str()).map(str::to_string);
-    Ok((file_name, url, size, sha1))
-}
-
-fn find_curseforge_compatible_mod_file(mod_id: u32, game_version: &str, loader: &str) -> Result<Value, String> {
-    let params = [
-        ("pageSize", "50".to_string()),
-        ("index", "0".to_string()),
-        ("gameVersion", game_version.to_string()),
-        ("modLoaderType", curseforge_loader_type(loader).to_string()),
-    ];
-    let response = curseforge_request(&format!("/mods/{mod_id}/files"), &params)?;
-    let files = response["data"].as_array().ok_or_else(|| format!("CurseForge returned no files for required dependency {mod_id}."))?;
-    files.iter().find(|file| {
-        file["isAvailable"].as_bool().unwrap_or(true)
-            && file["fileName"].as_str().map(|n| n.to_ascii_lowercase().ends_with(".jar")).unwrap_or(false)
-            && file["gameVersions"].as_array().map(|v| v.iter().any(|x| x.as_str() == Some(game_version))).unwrap_or(false)
-    }).cloned().ok_or_else(|| format!("No compatible CurseForge file found for required dependency {mod_id} ({game_version}, {loader})."))
-}
-
-fn install_curseforge_required_dependencies(
-    mod_id: u32,
-    game_version: &str,
-    loader: &str,
-    mods_dir: &Path,
-    visited: &mut HashSet<u32>,
-    depth: usize,
-) -> Result<usize, String> {
-    if depth > 8 { return Err("CurseForge dependency chain is too deep; installation was stopped safely.".into()); }
-    if !visited.insert(mod_id) { return Ok(0); }
-    if visited.len() > 32 { return Err("CurseForge mod has more than 32 required dependencies; installation was stopped safely.".into()); }
-    let file = find_curseforge_compatible_mod_file(mod_id, game_version, loader)?;
-    let mut installed = 0usize;
-    if let Some(dependencies) = file["dependencies"].as_array() {
-        for dependency in dependencies.iter().filter(|d| d["relationType"].as_i64() == Some(3)) {
-            let required_id = dependency["modId"].as_u64().and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| format!("CurseForge returned an invalid required dependency for mod {mod_id}."))?;
-            installed += install_curseforge_required_dependencies(required_id, game_version, loader, mods_dir, visited, depth + 1)?;
-        }
-    }
-    let (name, url, size, sha1) = curseforge_file_download_info(mod_id, &file)?;
-    download_curseforge_file(&url, &mods_dir.join(name), size, sha1.as_deref())?;
-    Ok(installed + 1)
-}
-
-fn copy_curseforge_overrides(
-    archive: &mut ZipArchive<fs::File>,
-    prefix: &str,
-    minecraft_dir: &Path,
-    total_bytes: &mut u64,
-) -> Result<(), String> {
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| format!("Could not inspect CurseForge modpack entry: {e}"))?;
-        let entry_name = entry.name().to_string();
-        if !entry_name.starts_with(prefix) || entry.is_dir() { continue; }
-        if entry.unix_mode().map(|mode| mode & 0o170000 == 0o120000).unwrap_or(false) {
-            return Err("CurseForge modpack contains a symbolic link; extraction was blocked.".into());
-        }
-        if entry.size() > 1024 * 1024 * 1024 {
-            return Err("A CurseForge override file exceeds the 1 GiB safety limit.".into());
-        }
-        *total_bytes = total_bytes.saturating_add(entry.size());
-        if *total_bytes > 3 * 1024 * 1024 * 1024 {
-            return Err("CurseForge overrides exceed the 3 GiB extraction safety limit.".into());
-        }
-        let relative = entry_name.strip_prefix(prefix).unwrap_or_default();
-        if relative.is_empty() { continue; }
-        let clean = safe_relative_path(relative)?;
-        let destination = minecraft_dir.join(clean);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create CurseForge override folder: {e}"))?;
-        }
-        let mut output = fs::File::create(&destination).map_err(|e| format!("Could not create CurseForge override: {e}"))?;
-        std::io::copy(&mut entry, &mut output).map_err(|e| format!("Could not extract CurseForge override: {e}"))?;
-    }
-    Ok(())
-}
-
-fn install_curseforge_modpack(
-    project_id: u32,
-    selected_file: &Value,
-    fallback_name: &str,
-) -> Result<String, String> {
-    let (archive_name, archive_url, archive_size, archive_sha1) = curseforge_file_download_info(project_id, selected_file)?;
-    if !archive_name.to_ascii_lowercase().ends_with(".zip") {
-        return Err("CurseForge modpack download is not a ZIP archive.".into());
-    }
-    let cache_dir = home_dir()?.join(".cache/nova/curseforge-modpacks");
-    fs::create_dir_all(&cache_dir).map_err(|e| format!("Could not create CurseForge modpack cache: {e}"))?;
-    let file_id = selected_file["id"].as_u64().unwrap_or(0);
-    let archive_path = cache_dir.join(format!("curseforge-{project_id}-{file_id}.zip"));
-    download_curseforge_file(&archive_url, &archive_path, archive_size, archive_sha1.as_deref())?;
-
-    let manifest_bytes = (|| -> Result<Vec<u8>, String> {
-        let file = fs::File::open(&archive_path).map_err(|e| format!("Could not open CurseForge modpack: {e}"))?;
-        let mut archive = ZipArchive::new(file).map_err(|e| format!("CurseForge modpack is not a valid ZIP archive: {e}"))?;
-        let mut manifest = archive.by_name("manifest.json").map_err(|e| format!("CurseForge modpack has no manifest.json: {e}"))?;
-        if manifest.size() > 8 * 1024 * 1024 { return Err("CurseForge modpack manifest is unexpectedly large.".into()); }
-        let mut bytes = Vec::new();
-        manifest.read_to_end(&mut bytes).map_err(|e| format!("Could not read CurseForge modpack manifest: {e}"))?;
-        Ok(bytes)
-    })();
-    let manifest_bytes = match manifest_bytes {
-        Ok(bytes) => bytes,
-        Err(error) => { let _ = fs::remove_file(&archive_path); return Err(error); }
-    };
-    let manifest: Value = match serde_json::from_slice(&manifest_bytes) {
-        Ok(value) => value,
-        Err(error) => { let _ = fs::remove_file(&archive_path); return Err(format!("Could not parse CurseForge manifest: {error}")); }
-    };
-    let minecraft_version = manifest["minecraft"]["version"].as_str().unwrap_or_default().to_string();
-    if !valid_version(&minecraft_version) {
-        let _ = fs::remove_file(&archive_path);
-        return Err("CurseForge modpack manifest has an invalid Minecraft version.".into());
-    }
-    let loader_entry = manifest["minecraft"]["modLoaders"].as_array()
-        .and_then(|items| items.iter().find(|item| item["primary"].as_bool() == Some(true)).or_else(|| items.first()));
-    let (loader, loader_version) = if let Some(item) = loader_entry {
-        let id = item["id"].as_str().unwrap_or_default();
-        if let Some(version) = id.strip_prefix("fabric-") { ("fabric", version.to_string()) }
-        else if let Some(version) = id.strip_prefix("forge-") { ("forge", version.to_string()) }
-        else if let Some(version) = id.strip_prefix("neoforge-") { ("neoforge", version.to_string()) }
-        else if let Some(version) = id.strip_prefix("quilt-") { ("quilt", version.to_string()) }
-        else {
-            let _ = fs::remove_file(&archive_path);
-            return Err(format!("Unsupported CurseForge mod loader in modpack: {id}"));
-        }
-    } else { ("vanilla", String::new()) };
-    if loader != "vanilla" && !valid_version(&loader_version) {
-        let _ = fs::remove_file(&archive_path);
-        return Err("CurseForge modpack declares an invalid loader version.".into());
-    }
-    let project_meta = match curseforge_request(&format!("/mods/{project_id}"), &[]) {
-        Ok(value) => value,
-        Err(error) => { let _ = fs::remove_file(&archive_path); return Err(error); }
-    };
-    let display_name = project_meta["data"]["name"].as_str()
-        .or_else(|| manifest["name"].as_str())
-        .unwrap_or(fallback_name).trim();
-    let profile_name = if display_name.is_empty() { fallback_name.trim() } else { display_name };
-    let profile_name = if profile_name.is_empty() { "CurseForge Modpack" } else { profile_name };
-    let profile_id = next_profile_id(profile_name)?;
-    if let Err(error) = create_prism_profile(profile_name.to_string(), minecraft_version.clone(), loader.to_string(), loader_version.clone()) {
-        let _ = fs::remove_file(&archive_path);
-        return Err(error);
-    }
-    let instance = match safe_instance_dir(&profile_id) {
-        Ok(path) => path,
-        Err(error) => { let _ = fs::remove_file(&archive_path); return Err(error); }
-    };
-    let minecraft_dir = content_game_dir(&instance);
-    let mods_dir = mods_dir_for(&instance);
-    let result = (|| -> Result<usize, String> {
-        let files = manifest["files"].as_array().ok_or_else(|| "CurseForge manifest has no files list.".to_string())?;
-        if files.len() > 2000 { return Err("CurseForge modpack lists more than 2,000 files; installation was stopped for safety.".into()); }
-        let mut installed = 0usize;
-        let mut downloaded_bytes = 0u64;
-        for entry in files {
-            if entry["required"].as_bool() == Some(false) { continue; }
-            let dependency_project = entry["projectID"].as_u64().and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| "CurseForge manifest contains an invalid project ID.".to_string())?;
-            let dependency_file = entry["fileID"].as_u64().ok_or_else(|| "CurseForge manifest contains an invalid file ID.".to_string())?;
-            let response = curseforge_request(&format!("/mods/{dependency_project}/files/{dependency_file}"), &[])?;
-            let file = &response["data"];
-            let (filename, url, size, sha1) = curseforge_file_download_info(dependency_project, file)?;
-            if !filename.to_ascii_lowercase().ends_with(".jar") {
-                return Err(format!("Required modpack item '{filename}' is not a JAR; NOVA left the profile unmodified."));
-            }
-            download_curseforge_file(&url, &mods_dir.join(&filename), size, sha1.as_deref())?;
-            let actual_size = fs::metadata(mods_dir.join(&filename)).map(|metadata| metadata.len()).unwrap_or(0);
-            downloaded_bytes = downloaded_bytes.saturating_add(actual_size);
-            if downloaded_bytes > 3 * 1024 * 1024 * 1024 {
-                return Err("CurseForge modpack downloads exceed the 3 GiB safety limit.".into());
-            }
-            installed += 1;
-        }
-        let file = fs::File::open(&archive_path).map_err(|e| format!("Could not reopen CurseForge modpack: {e}"))?;
-        let mut archive = ZipArchive::new(file).map_err(|e| format!("Could not reopen CurseForge modpack ZIP: {e}"))?;
-        let override_dir = manifest["overrides"].as_str().filter(|v| !v.trim().is_empty()).unwrap_or("overrides");
-        let safe_prefix = safe_relative_path(override_dir)?;
-        let prefix = format!("{}/", safe_prefix.to_string_lossy().trim_end_matches('/'));
-        let mut extracted = downloaded_bytes;
-        copy_curseforge_overrides(&mut archive, &prefix, &minecraft_dir, &mut extracted)?;
-        Ok(installed)
-    })();
-    let _ = fs::remove_file(&archive_path);
-    match result {
-        Ok(count) => {
-            append_log("INFO", &format!("Installed CurseForge modpack {project_id} as profile {profile_id}"));
-            Ok(format!("Installed CurseForge modpack '{profile_name}' as a new profile with {count} required files. Refresh the Library to see it."))
-        }
-        Err(error) => {
-            let _ = fs::remove_dir_all(&instance);
-            append_log("ERROR", &format!("CurseForge modpack {project_id} install rolled back: {error}"));
-            Err(format!("CurseForge modpack installation was rolled back: {error}"))
-        }
-    }
-}
-
-#[tauri::command]
-fn install_curseforge_catalog_item(instance_id: String, project_id: String, content_type: String, world_name: Option<String>) -> Result<String, String> {
-    if !valid_content_type(&content_type) { return Err("Unsupported CurseForge category.".into()); }
-    let mod_id: u32 = project_id.parse().map_err(|_| "Invalid CurseForge project ID.".to_string())?;
-    let (game_version, loader) = instance_game_details(&instance_id)?;
-    if content_type == "mod" && loader == "vanilla" { return Err("Mods require a modded profile (Fabric, Forge, NeoForge or Quilt).".into()); }
-    let mut params = vec![("pageSize", "50".to_string()), ("index", "0".to_string())];
-    if content_type != "modpack" { params.push(("gameVersion", game_version.clone())); }
-    if content_type == "mod" { params.push(("modLoaderType", curseforge_loader_type(&loader).to_string())); }
-    let path = format!("/mods/{mod_id}/files");
-    let response = curseforge_request(&path, &params)?;
-    let files = response["data"].as_array().ok_or_else(|| "CurseForge returned no downloadable files.".to_string())?;
-    let expected_ext = if content_type == "mod" { ".jar" } else { ".zip" };
-    let selected = files.iter().find(|file| {
-        file["isAvailable"].as_bool().unwrap_or(true)
-            && file["fileName"].as_str().map(|n| n.to_ascii_lowercase().ends_with(expected_ext)).unwrap_or(false)
-            && (content_type == "modpack" || file["gameVersions"].as_array().map(|v| v.iter().any(|x| x.as_str() == Some(game_version.as_str()))).unwrap_or(false))
-    }).ok_or_else(|| format!("No available {expected_ext} file was found for Minecraft {game_version} and this profile."))?;
-    let file_name = selected["fileName"].as_str().ok_or_else(|| "CurseForge file has no filename.".to_string())?;
-    if file_name.chars().any(|c| matches!(c, '/' | '\\' | '\n' | '\r' | '\0')) || file_name == "." || file_name == ".." { return Err("CurseForge returned an unsafe filename; the download was blocked.".into()); }
-    let mut download_url = selected["downloadUrl"].as_str().unwrap_or_default().to_string();
-    if download_url.is_empty() {
-        let file_id = selected["id"].as_i64().ok_or_else(|| "CurseForge file has no numeric file ID.".to_string())?;
-        let response = curseforge_request(&format!("/mods/{mod_id}/files/{file_id}/download-url"), &[])?;
-        download_url = response["data"].as_str().unwrap_or_default().to_string();
-    }
-    if !valid_curseforge_download_url(&download_url) { return Err("CurseForge did not return an allowed HTTPS file URL.".into()); }
-    let expected_size = selected["fileLength"].as_u64();
-    let expected_sha1 = selected["hashes"].as_array().and_then(|a| a.iter().find(|h| h["algo"].as_i64() == Some(1))).and_then(|h| h["value"].as_str());
-    let instance = safe_instance_dir(&instance_id)?;
-    let minecraft = content_game_dir(&instance);
-    if content_type == "world" {
-        let cache_dir = home_dir()?.join(".cache/nova/curseforge-worlds");
-        fs::create_dir_all(&cache_dir).map_err(|e| format!("Could not create temporary world folder: {e}"))?;
-        let archive = cache_dir.join(format!("curseforge-{mod_id}-{}", selected["id"].as_i64().unwrap_or(0).to_string() + ".zip"));
-        download_curseforge_file(&download_url, &archive, expected_size, expected_sha1)?;
-        let base_name = selected["displayName"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(file_name).trim_end_matches(".zip");
-        let clean_name: String = base_name.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\') { '-' } else { c }).collect();
-        let result = import_world_archive(instance_id, archive.to_string_lossy().to_string(), clean_name);
-        let _ = fs::remove_file(&archive);
-        return result;
-    }
-    if content_type == "modpack" {
-        let name = selected["displayName"].as_str().unwrap_or("CurseForge Modpack");
-        return install_curseforge_modpack(mod_id, selected, name);
-    }
-    if content_type == "mod" {
-        let target_dir = mods_dir_for(&instance);
-        fs::create_dir_all(&target_dir).map_err(|e| format!("Could not create mods folder: {e}"))?;
-        let mut visited = HashSet::new();
-        visited.insert(mod_id);
-        let mut required_installed = 0usize;
-        if let Some(dependencies) = selected["dependencies"].as_array() {
-            for dependency in dependencies.iter().filter(|d| d["relationType"].as_i64() == Some(3)) {
-                let required_id = dependency["modId"].as_u64().and_then(|v| u32::try_from(v).ok())
-                    .ok_or_else(|| "CurseForge returned an invalid required dependency ID.".to_string())?;
-                required_installed += install_curseforge_required_dependencies(required_id, &game_version, &loader, &target_dir, &mut visited, 1)?;
-            }
-        }
-        let destination = target_dir.join(file_name);
-        download_curseforge_file(&download_url, &destination, expected_size, expected_sha1)?;
-        append_log("INFO", &format!("Installed CurseForge mod {mod_id} and {required_installed} required dependencies into profile {instance_id}"));
-        return Ok(format!("Installed {file_name} and resolved {required_installed} required dependencies."));
-    }
-
-    let target_dir = match content_type.as_str() {
-        "mod" => { if !mods_dir_for(&instance).is_dir() { fs::create_dir_all(mods_dir_for(&instance)).map_err(|e| format!("Could not create mods folder: {e}"))?; } mods_dir_for(&instance) },
-        "shader" => minecraft.join("shaderpacks"),
-        "resourcepack" => minecraft.join("resourcepacks"),
-        "datapack" => {
-            let world = world_name.ok_or_else(|| "Choose a world before installing a datapack.".to_string())?;
-            if world.is_empty() || world.len() > 100 || world.chars().any(|c| matches!(c, '/' | '\\' | '\n' | '\r')) || world == "." || world == ".." { return Err("Invalid world name.".into()); }
-            let world_dir = minecraft.join("saves").join(&world);
-            if !world_dir.join("level.dat").is_file() { return Err("Selected world was not found or has no level.dat file.".into()); }
-            world_dir.join("datapacks")
-        },
-        _ => return Err("Unsupported CurseForge install target.".into()),
-    };
-    fs::create_dir_all(&target_dir).map_err(|e| format!("Could not create install folder: {e}"))?;
-    let destination = target_dir.join(file_name);
-    download_curseforge_file(&download_url, &destination, expected_size, expected_sha1)?;
-    append_log("INFO", &format!("Installed CurseForge {content_type} {mod_id} into profile {instance_id}"));
-    Ok(format!("Installed {file_name} from CurseForge into the selected profile."))
-}
-
 fn safe_relative_path(value: &str) -> Result<PathBuf, String> {
     if value.is_empty() || value.contains('\\') || value.starts_with('/') || value.contains('\0') {
         return Err("Archive contains an unsafe path; the operation was stopped.".into());
@@ -1125,9 +636,6 @@ fn allowed_modrinth_download(url: &str) -> bool {
         "objects.githubusercontent.com" | "github-releases.githubusercontent.com")
         || authority.ends_with(".githubusercontent.com")
         || authority.ends_with(".gitlabusercontent.com")
-        || authority == "edge.forgecdn.net"
-        || authority.ends_with(".forgecdn.net")
-        || authority.ends_with(".curseforge.com")
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -1294,7 +802,7 @@ fn copy_mrpack_overrides(archive: &mut ZipArchive<fs::File>, prefix: &str, minec
     Ok(())
 }
 
-fn install_modrinth_modpack(instance_id: &str, project_id: &str, pack_name: &str, game_version: &str) -> Result<String, String> {
+fn install_modrinth_modpack(project_id: &str, pack_name: &str, game_version: &str) -> Result<String, String> {
     let version = latest_compatible_catalog_version(project_id, game_version, None)?;
     let cache_dir = home_dir()?.join(".cache/nova/modpacks");
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Could not create modpack cache: {e}"))?;
@@ -1378,7 +886,7 @@ fn install_modrinth_catalog_item(instance_id: String, project_id: String, conten
         let project_text = modrinth_get(&format!("/project/{project_id}"), &[])?;
         let project: Value = serde_json::from_str(&project_text).map_err(|e| format!("Could not read modpack details: {e}"))?;
         let name = project["title"].as_str().unwrap_or("Modrinth Modpack");
-        return install_modrinth_modpack(&instance_id, &project_id, name, &game_version);
+        return install_modrinth_modpack(&project_id, name, &game_version);
     }
     if content_type == "mod" && loader == "vanilla" { return Err("Mods need a mod loader.".into()); }
     let version = latest_compatible_catalog_version(&project_id, &game_version, None)?;
@@ -1401,6 +909,213 @@ fn install_modrinth_catalog_item(instance_id: String, project_id: String, conten
     let filename = downloaded.file_name().and_then(|n| n.to_str()).unwrap_or("package.zip").to_string();
     append_log("INFO", &format!("Installed Modrinth {content_type} {project_id} to profile {instance_id}"));
     Ok(format!("Installed {filename} into {content_type} folder."))
+}
+
+
+// NOVA_1_0_MODRINTH_EXPLORER
+#[derive(Debug, Clone, Serialize)]
+struct NovaModrinthGalleryImage {
+    url: String,
+    title: String,
+    description: String,
+    featured: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NovaModrinthProjectDetails {
+    project_id: String,
+    slug: String,
+    title: String,
+    description: String,
+    body: String,
+    project_type: String,
+    downloads: u64,
+    followers: u64,
+    categories: Vec<String>,
+    client_side: String,
+    server_side: String,
+    license: String,
+    source_url: String,
+    issues_url: String,
+    wiki_url: String,
+    discord_url: String,
+    gallery: Vec<NovaModrinthGalleryImage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NovaModrinthVersionInfo {
+    id: String,
+    name: String,
+    version_number: String,
+    version_type: String,
+    date_published: String,
+    game_versions: Vec<String>,
+    loaders: Vec<String>,
+    featured: bool,
+    primary_file: String,
+}
+
+#[tauri::command]
+fn get_modrinth_project_details(project_id: String) -> Result<NovaModrinthProjectDetails, String> {
+    if !valid_modrinth_id(&project_id) { return Err("Invalid Modrinth project ID.".into()); }
+    let text = modrinth_get(&format!("/project/{project_id}"), &[])?;
+    let data: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Could not parse Modrinth project details: {e}"))?;
+    let gallery = data["gallery"].as_array().map(|items| items.iter().filter_map(|item| {
+        let url = item["url"].as_str()?.to_string();
+        Some(NovaModrinthGalleryImage {
+            url,
+            title: item["title"].as_str().unwrap_or_default().to_string(),
+            description: item["description"].as_str().unwrap_or_default().to_string(),
+            featured: item["featured"].as_bool().unwrap_or(false),
+        })
+    }).collect()).unwrap_or_default();
+    let categories = data["categories"].as_array().map(|items| items.iter()
+        .filter_map(|item| item.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    Ok(NovaModrinthProjectDetails {
+        project_id: data["id"].as_str().unwrap_or(&project_id).to_string(),
+        slug: data["slug"].as_str().unwrap_or_default().to_string(),
+        title: data["title"].as_str().unwrap_or("Untitled Modrinth project").to_string(),
+        description: data["description"].as_str().unwrap_or_default().to_string(),
+        body: data["body"].as_str().unwrap_or_default().to_string(),
+        project_type: data["project_type"].as_str().unwrap_or_default().to_string(),
+        downloads: data["downloads"].as_u64().unwrap_or(0),
+        followers: data["followers"].as_u64().unwrap_or(0),
+        categories,
+        client_side: data["client_side"].as_str().unwrap_or("unknown").to_string(),
+        server_side: data["server_side"].as_str().unwrap_or("unknown").to_string(),
+        license: data["license"]["id"].as_str().unwrap_or("Unknown").to_string(),
+        source_url: data["source_url"].as_str().unwrap_or_default().to_string(),
+        issues_url: data["issues_url"].as_str().unwrap_or_default().to_string(),
+        wiki_url: data["wiki_url"].as_str().unwrap_or_default().to_string(),
+        discord_url: data["discord_url"].as_str().unwrap_or_default().to_string(),
+        gallery,
+    })
+}
+
+#[tauri::command]
+fn get_modrinth_project_versions(
+    instance_id: String,
+    project_id: String,
+    content_type: String,
+) -> Result<Vec<NovaModrinthVersionInfo>, String> {
+    if !valid_modrinth_id(&project_id) { return Err("Invalid Modrinth project ID.".into()); }
+    if !matches!(content_type.as_str(), "mod" | "shader" | "resourcepack" | "datapack" | "modpack") {
+        return Err("Unsupported Modrinth project category.".into());
+    }
+    let (game_version, loader) = instance_game_details(&instance_id)?;
+    if content_type == "mod" && loader == "vanilla" {
+        return Err("Mods need a mod loader. Select a Fabric, Forge, NeoForge or Quilt profile.".into());
+    }
+    let mut params = vec![
+        ("game_versions", json!([game_version]).to_string()),
+        ("include_changelog", "false".to_string()),
+    ];
+    if content_type == "mod" { params.push(("loaders", json!([loader]).to_string())); }
+    let text = modrinth_get(&format!("/project/{project_id}/version"), &params)?;
+    let data: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Could not parse Modrinth project versions: {e}"))?;
+    let versions = data.as_array().ok_or_else(|| "Modrinth returned an invalid version list.".to_string())?;
+    let result = versions.iter().filter_map(|version| {
+        let id = version["id"].as_str()?.to_string();
+        let game_versions = version["game_versions"].as_array().map(|items| items.iter()
+            .filter_map(|item| item.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+        let loaders = version["loaders"].as_array().map(|items| items.iter()
+            .filter_map(|item| item.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
+        if !game_versions.iter().any(|item| item == &game_version) { return None; }
+        if content_type == "mod" && !loaders.iter().any(|item| item == &loader) { return None; }
+        let primary_file = version["files"].as_array().and_then(|files| files.iter()
+            .find(|file| file["primary"].as_bool() == Some(true))
+            .or_else(|| files.first()))
+            .and_then(|file| file["filename"].as_str()).unwrap_or_default().to_string();
+        Some(NovaModrinthVersionInfo {
+            id,
+            name: version["name"].as_str().unwrap_or_default().to_string(),
+            version_number: version["version_number"].as_str().unwrap_or("unknown").to_string(),
+            version_type: version["version_type"].as_str().unwrap_or("release").to_string(),
+            date_published: version["date_published"].as_str().unwrap_or_default().to_string(),
+            game_versions,
+            loaders,
+            featured: version["featured"].as_bool().unwrap_or(false),
+            primary_file,
+        })
+    }).collect();
+    Ok(result)
+}
+
+#[tauri::command]
+fn install_modrinth_project_version(
+    instance_id: String,
+    project_id: String,
+    version_id: String,
+    content_type: String,
+    world_name: Option<String>,
+) -> Result<String, String> {
+    if !valid_modrinth_id(&project_id) || !valid_modrinth_id(&version_id) {
+        return Err("Invalid Modrinth project or version ID.".into());
+    }
+    if !matches!(content_type.as_str(), "mod" | "shader" | "resourcepack" | "datapack") {
+        return Err("This project type does not support direct version installation here. Modpacks use the dedicated profile installer.".into());
+    }
+    let (game_version, loader) = instance_game_details(&instance_id)?;
+    if content_type == "mod" && loader == "vanilla" {
+        return Err("Mods need a mod loader. Select a compatible modded profile.".into());
+    }
+    let version_text = modrinth_get(&format!("/version/{version_id}"), &[])?;
+    let version: Value = serde_json::from_str(&version_text)
+        .map_err(|e| format!("Could not parse selected Modrinth version: {e}"))?;
+    if version["project_id"].as_str() != Some(project_id.as_str()) {
+        return Err("The selected version does not belong to this Modrinth project.".into());
+    }
+    let game_ok = version["game_versions"].as_array().map(|items| items.iter()
+        .any(|item| item.as_str() == Some(game_version.as_str()))).unwrap_or(false);
+    if !game_ok { return Err(format!("This version is not compatible with Minecraft {game_version}.")); }
+
+    if content_type == "mod" {
+        let loader_ok = version["loaders"].as_array().map(|items| items.iter()
+            .any(|item| item.as_str() == Some(loader.as_str()))).unwrap_or(false);
+        if !loader_ok { return Err(format!("This version is not compatible with the {loader} loader.")); }
+        let instance = safe_instance_dir(&instance_id)?;
+        let mut context = ModrinthInstallContext {
+            mods_dir: mods_dir_for(&instance),
+            instance_id: instance_id.clone(),
+            game_version: game_version.clone(),
+            loader: loader.clone(),
+            seen_projects: HashSet::new(),
+            seen_versions: HashSet::new(),
+            installed: Vec::new(),
+            tracked: Vec::new(),
+        };
+        context.seen_projects.insert(project_id.clone());
+        install_modrinth_version(version, &mut context, 0)?;
+        if let Err(error) = nova_merge_tracked_mods(&context.tracked) {
+            append_log("WARN", &format!("Installed selected Modrinth version {project_id}, but update tracking could not be saved: {error}"));
+        }
+        append_log("INFO", &format!("Installed selected Modrinth version for {project_id} into {instance_id} ({game_version}, {loader})"));
+        return Ok(format!("Installed the selected version and {} required file(s)/dependency file(s).", context.installed.len()));
+    }
+
+    let instance = safe_instance_dir(&instance_id)?;
+    let minecraft = content_game_dir(&instance);
+    let (target_dir, world_label) = match content_type.as_str() {
+        "shader" => (minecraft.join("shaderpacks"), String::new()),
+        "resourcepack" => (minecraft.join("resourcepacks"), String::new()),
+        "datapack" => {
+            let world = world_name.ok_or_else(|| "Choose a world before installing a datapack.".to_string())?;
+            if world.is_empty() || world.len() > 100 || world.chars().any(|c| matches!(c, '/' | '\\' | '\n' | '\r' | '\0')) || world == "." || world == ".." {
+                return Err("Invalid world name.".into());
+            }
+            let world_dir = minecraft.join("saves").join(&world);
+            if !world_dir.join("level.dat").is_file() { return Err("The selected world was not found or has no level.dat file.".into()); }
+            (world_dir.join("datapacks"), world)
+        }
+        _ => return Err("Unsupported project type.".into()),
+    };
+    let downloaded = download_project_archive(&version, &target_dir, &[".zip"])?;
+    let filename = downloaded.file_name().and_then(|name| name.to_str()).unwrap_or("package.zip").to_string();
+    append_log("INFO", &format!("Installed selected Modrinth {content_type} version {version_id} into profile {instance_id}"));
+    if world_label.is_empty() { Ok(format!("Installed selected version {filename} into {content_type}.")) }
+    else { Ok(format!("Installed selected datapack {filename} into world '{world_label}'.")) }
 }
 
 #[tauri::command]
@@ -1580,6 +1295,96 @@ fn toggle_installed_content(instance_id: String, category: String, filename: Str
 }
 
 #[tauri::command]
+fn uninstall_installed_content(
+    instance_id: String,
+    category: String,
+    filename: String,
+    world_name: Option<String>,
+) -> Result<String, String> {
+    if filename.is_empty()
+        || filename.len() > 255
+        || filename.chars().any(|c| matches!(c, '/' | '\\' | '\n' | '\r' | '\0'))
+        || filename == "."
+        || filename == ".."
+    {
+        return Err("Invalid content filename.".into());
+    }
+
+    let instance = safe_instance_dir(&instance_id)?;
+    let minecraft = content_game_dir(&instance);
+    let (directory, extension) = match category.as_str() {
+        "mod" => (mods_dir_for(&instance), ".jar"),
+        "shader" => (minecraft.join("shaderpacks"), ".zip"),
+        "resourcepack" => (minecraft.join("resourcepacks"), ".zip"),
+        "datapack" => {
+            let world = world_name.ok_or_else(|| "Choose the world that owns this datapack.".to_string())?;
+            if world.is_empty()
+                || world.len() > 100
+                || world.chars().any(|c| matches!(c, '/' | '\\' | '\n' | '\r' | '\0'))
+                || world == "."
+                || world == ".."
+            {
+                return Err("Invalid world name.".into());
+            }
+            let world_dir = minecraft.join("saves").join(&world);
+            if !world_dir.join("level.dat").is_file() {
+                return Err("The selected world was not found.".into());
+            }
+            (world_dir.join("datapacks"), ".zip")
+        }
+        "world" => return Err("World saves are protected from this uninstall action.".into()),
+        _ => return Err("Unsupported content category.".into()),
+    };
+
+    let lower_name = filename.to_ascii_lowercase();
+    let enabled_suffix = extension;
+    let disabled_suffix = format!("{extension}.disabled");
+    if !lower_name.ends_with(enabled_suffix) && !lower_name.ends_with(&disabled_suffix) {
+        return Err("The selected file does not match the expected content type.".into());
+    }
+
+    let source = directory.join(&filename);
+    let metadata = fs::symlink_metadata(&source)
+        .map_err(|e| format!("Could not inspect installed content: {e}"))?;
+    if !metadata.file_type().is_file() {
+        return Err("Only regular installed files can be uninstalled.".into());
+    }
+
+    // Keep the Modrinth update registry in sync. Save it before removing the
+    // JAR; restore the original registry if the file removal itself fails.
+    let original_registry = if category == "mod" {
+        Some(nova_load_tracked_mods()?)
+    } else {
+        None
+    };
+    if let Some(records) = original_registry.as_ref() {
+        let tracked_filename = filename.strip_suffix(".disabled").unwrap_or(&filename);
+        let remaining: Vec<NovaTrackedMod> = records
+            .iter()
+            .filter(|record| {
+                !(record.instance_id == instance_id
+                    && (record.filename == filename || record.filename == tracked_filename))
+            })
+            .cloned()
+            .collect();
+        nova_save_tracked_mods(&remaining)
+            .map_err(|e| format!("Could not update Modrinth tracking; file was left untouched: {e}"))?;
+    }
+
+    if let Err(error) = fs::remove_file(&source) {
+        if let Some(records) = original_registry.as_ref() {
+            if let Err(restore_error) = nova_save_tracked_mods(records) {
+                append_log("ERROR", &format!("Could not restore Modrinth registry after uninstall failure: {restore_error}"));
+            }
+        }
+        return Err(format!("Could not uninstall {filename}: {error}"));
+    }
+
+    append_log("INFO", &format!("Uninstalled {category} {filename} from Prism profile {instance_id}"));
+    Ok(format!("Uninstalled {filename} from this profile."))
+}
+
+#[tauri::command]
 fn get_installed_mods(instance_id: String) -> Result<Vec<ModFile>, String> {
     let instance_dir = safe_instance_dir(&instance_id)?;
     let mods_dir = mods_dir_for(&instance_dir);
@@ -1645,6 +1450,547 @@ fn write_nova_log(level: String, message: String) -> Result<(), String> {
     append_log(safe_level, &message); Ok(())
 }
 
+
+// NOVA_1_0_CORE_FEATURES
+#[derive(Debug, Clone, Serialize)]
+struct NovaBackupInfo {
+    id: String,
+    profile_name: String,
+    created_at: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NovaSystemInfo {
+    operating_system: String,
+    kernel: String,
+    processor: String,
+    memory_total: String,
+    graphics: String,
+    storage: String,
+}
+
+fn nova_backup_root(instance_id: &str) -> Result<PathBuf, String> {
+    // instance_id is validated by safe_instance_dir before this helper is called.
+    if instance_id.is_empty() || instance_id.contains('/') || instance_id.contains('\\') || instance_id == "." || instance_id == ".." {
+        return Err("Invalid profile ID for backup.".into());
+    }
+    Ok(home_dir()?.join(".local/state/nova/backups/profiles").join(instance_id))
+}
+
+fn nova_copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
+    if !source.is_dir() {
+        return Err(format!("Backup source is not a directory: {}", source.display()));
+    }
+    fs::create_dir_all(destination).map_err(|e| format!("Could not create {}: {e}", destination.display()))?;
+    for entry in fs::read_dir(source).map_err(|e| format!("Could not read {}: {e}", source.display()))? {
+        let entry = entry.map_err(|e| format!("Could not read backup entry: {e}"))?;
+        let file_type = entry.file_type().map_err(|e| format!("Could not inspect backup entry: {e}"))?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        // Never follow symlinks while making or restoring a backup.
+        if file_type.is_symlink() {
+            continue;
+        } else if file_type.is_dir() {
+            nova_copy_directory(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("Could not copy {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn nova_directory_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(path) else { return 0; };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue; };
+        if kind.is_symlink() { continue; }
+        if kind.is_dir() {
+            total = total.saturating_add(nova_directory_size(&entry.path()));
+        } else if kind.is_file() {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
+fn nova_timestamp_id() -> String {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().to_string()
+}
+
+#[tauri::command]
+fn duplicate_prism_instance(instance_id: String) -> Result<String, String> {
+    let source = safe_instance_dir(&instance_id)?;
+    let original_name = read_instance_name(&source, &instance_id);
+    let short_name: String = original_name.chars().take(40).collect();
+    let new_name = format!("{short_name} Copy");
+    let new_id = next_profile_id(&new_name)?;
+    let destination = prism_data_dir()?.join("instances").join(&new_id);
+    if let Err(error) = nova_copy_directory(&source, &destination) {
+        let _ = fs::remove_dir_all(&destination);
+        return Err(error);
+    }
+    let result = (|| -> Result<(), String> {
+        let config = destination.join("instance.cfg");
+        let contents = fs::read_to_string(&config).map_err(|e| format!("Could not read duplicated profile config: {e}"))?;
+        let updated = set_ini_general_value(&contents, "name", &new_name);
+        fs::write(&config, updated).map_err(|e| format!("Could not rename duplicated profile: {e}"))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&destination);
+        return Err(error);
+    }
+    append_log("INFO", &format!("Duplicated Prism profile {instance_id} as {new_id}"));
+    Ok(format!("Created '{new_name}' as a separate Prism profile."))
+}
+
+#[tauri::command]
+fn backup_prism_instance(instance_id: String) -> Result<NovaBackupInfo, String> {
+    let instance = safe_instance_dir(&instance_id)?;
+    let profile_name = read_instance_name(&instance, &instance_id);
+    let root = nova_backup_root(&instance_id)?;
+    fs::create_dir_all(&root).map_err(|e| format!("Could not create profile backup folder: {e}"))?;
+    let backup_id = nova_timestamp_id();
+    let destination = root.join(&backup_id);
+    if let Err(error) = nova_copy_directory(&instance, &destination) {
+        let _ = fs::remove_dir_all(&destination);
+        return Err(error);
+    }
+    let size_bytes = nova_directory_size(&destination);
+    append_log("INFO", &format!("Created profile backup for {instance_id}: {backup_id} ({size_bytes} bytes)"));
+    Ok(NovaBackupInfo { id: backup_id.clone(), profile_name, created_at: backup_id, size_bytes })
+}
+
+#[tauri::command]
+fn get_prism_backups(instance_id: String) -> Result<Vec<NovaBackupInfo>, String> {
+    let instance = safe_instance_dir(&instance_id)?;
+    let _ = instance;
+    let root = nova_backup_root(&instance_id)?;
+    if !root.is_dir() { return Ok(Vec::new()); }
+    let mut backups = Vec::new();
+    for entry in fs::read_dir(&root).map_err(|e| format!("Could not read profile backups: {e}"))? {
+        let entry = entry.map_err(|e| format!("Could not read backup entry: {e}"))?;
+        let path = entry.path();
+        if !path.is_dir() { continue; }
+        let Some(id) = path.file_name().and_then(|v| v.to_str()).map(str::to_string) else { continue; };
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) { continue; }
+        let profile_name = read_instance_name(&path, &instance_id);
+        let size_bytes = nova_directory_size(&path);
+        backups.push(NovaBackupInfo { id: id.clone(), profile_name, created_at: id, size_bytes });
+    }
+    backups.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(backups)
+}
+
+#[tauri::command]
+fn restore_prism_backup(instance_id: String, backup_id: String) -> Result<String, String> {
+    let instance = safe_instance_dir(&instance_id)?;
+    if backup_id.is_empty() || backup_id.len() > 32 || !backup_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Invalid backup ID.".into());
+    }
+    let backup = nova_backup_root(&instance_id)?.join(&backup_id);
+    if !backup.is_dir() || !backup.join("instance.cfg").is_file() {
+        return Err("The selected backup was not found or is incomplete.".into());
+    }
+    let instances_dir = prism_data_dir()?.join("instances");
+    let staging = instances_dir.join(format!(".nova-restore-{}", nova_timestamp_id()));
+    let rollback = instances_dir.join(format!(".nova-rollback-{}", nova_timestamp_id()));
+    if let Err(error) = nova_copy_directory(&backup, &staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&instance, &rollback) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("Could not stage the current profile safely: {error}"));
+    }
+    if let Err(error) = fs::rename(&staging, &instance) {
+        let _ = fs::rename(&rollback, &instance);
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("Could not restore the backup; the current profile was put back: {error}"));
+    }
+    if let Err(error) = fs::remove_dir_all(&rollback) {
+        append_log("WARN", &format!("Restored {instance_id}, but could not remove rollback folder {}: {error}", rollback.display()));
+    }
+    append_log("INFO", &format!("Restored profile {instance_id} from backup {backup_id}"));
+    Ok(format!("Restored profile '{instance_id}' from the selected backup."))
+}
+
+fn nova_command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() { return None; }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+#[tauri::command]
+fn get_nova_system_info() -> Result<NovaSystemInfo, String> {
+    let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let operating_system = os_release.lines()
+        .find_map(|line| line.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string()))
+        .unwrap_or_else(|| std::env::consts::OS.to_string());
+    let kernel = nova_command_output("uname", &["-r"]).unwrap_or_else(|| "Unknown".into());
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let processor = cpuinfo.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() == "model name" || key.trim() == "Hardware" { Some(value.trim().to_string()) } else { None }
+    }).unwrap_or_else(|| "Not detected".into());
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let memory_total = meminfo.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() == "MemTotal" {
+            let kib = value.split_whitespace().next()?.parse::<u64>().ok()?;
+            Some(format!("{:.1} GiB", kib as f64 / 1024.0 / 1024.0))
+        } else { None }
+    }).unwrap_or_else(|| "Not detected".into());
+    let graphics = nova_command_output("nvidia-smi", &["--query-gpu=name,memory.total", "--format=csv,noheader"])
+        .or_else(|| nova_command_output("sh", &["-c", "lspci | grep -Ei 'VGA|3D|Display' | head -n 2"]))
+        .unwrap_or_else(|| "GPU details unavailable".into());
+    let storage = nova_command_output("df", &["-h", "--output=source,size,avail,pcent", "/"])
+        .unwrap_or_else(|| "Storage details unavailable".into());
+    Ok(NovaSystemInfo { operating_system, kernel, processor, memory_total, graphics, storage })
+}
+
+fn install_nova_optimization_pack(instance_id: &str, preset: &str) -> Result<String, String> {
+    if preset != "balanced" { return Err("Unknown NOVA optimization preset.".into()); }
+    let (game_version, loader) = instance_game_details(instance_id)?;
+    if loader == "vanilla" { return Err("The optimization preset requires a mod loader. Select Fabric, Forge, NeoForge or Quilt.".into()); }
+    let instance = safe_instance_dir(instance_id)?;
+    let staging_root = instance.join(format!(".nova-optimization-stage-{}", nova_timestamp_id()));
+    let staging_mods = staging_root.join("mods");
+    fs::create_dir_all(&staging_mods).map_err(|e| format!("Could not prepare optimization staging folder: {e}"))?;
+    let slugs: &[&str] = match loader.as_str() {
+        "fabric" | "quilt" => &["sodium", "lithium", "ferrite-core", "immediatelyfast", "modernfix"],
+        "forge" | "neoforge" => &["embeddium", "ferrite-core", "immediatelyfast", "modernfix"],
+        _ => { let _ = fs::remove_dir_all(&staging_root); return Err("This mod loader is not supported by the optimization preset.".into()); }
+    };
+    let mut context = ModrinthInstallContext {
+        mods_dir: staging_mods.clone(),
+        instance_id: instance_id.to_string(),
+        game_version: game_version.clone(),
+        loader: loader.clone(),
+        seen_projects: HashSet::new(),
+        seen_versions: HashSet::new(),
+        installed: Vec::new(),
+        tracked: Vec::new(),
+    };
+    let mut resolved = 0usize;
+    let stage_result = (|| -> Result<(), String> {
+        for slug in slugs {
+            let text = match modrinth_get(&format!("/project/{slug}"), &[]) {
+                Ok(text) => text,
+                Err(_) => continue, // Presets are optional; one unavailable project must not block the rest.
+            };
+            let project: Value = match serde_json::from_str(&text) { Ok(value) => value, Err(_) => continue };
+            let Some(project_id) = project["id"].as_str() else { continue; };
+            if !valid_modrinth_id(project_id) { continue; }
+            let version = match compatible_project_version(project_id, &game_version, &loader) {
+                Ok(version) => version,
+                Err(_) => continue, // Modrinth compatibility metadata decides what is safe for this profile.
+            };
+            install_modrinth_version(version, &mut context, 0)?;
+            resolved += 1;
+        }
+        if resolved == 0 || context.installed.is_empty() {
+            return Err(format!("No compatible optimization mods were found for Minecraft {game_version} with {loader}. The profile was left unchanged."));
+        }
+        Ok(())
+    })();
+    if let Err(error) = stage_result {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+
+    let destination = mods_dir_for(&instance);
+    fs::create_dir_all(&destination).map_err(|e| format!("Could not access profile mods folder: {e}"))?;
+    let mut moved: Vec<PathBuf> = Vec::new();
+    let commit_result = (|| -> Result<usize, String> {
+        let entries = fs::read_dir(&staging_mods).map_err(|e| format!("Could not read staged optimization mods: {e}"))?;
+        let mut count = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Could not read staged mod: {e}"))?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
+            let target = destination.join(entry.file_name());
+            if target.exists() {
+                // Never overwrite a mod already installed by the user.
+                continue;
+            }
+            fs::rename(entry.path(), &target).map_err(|e| format!("Could not add optimization mod {}: {e}", target.display()))?;
+            moved.push(target);
+            count += 1;
+        }
+        if count == 0 { return Err("All compatible optimization mods are already installed. No files were changed.".into()); }
+        Ok(count)
+    })();
+    let _ = fs::remove_dir_all(&staging_root);
+    match commit_result {
+        Ok(count) => {
+            if let Err(error) = nova_merge_tracked_mods(&context.tracked) {
+                for path in moved { let _ = fs::remove_file(path); }
+                return Err(format!("Optimization mods were installed, but NOVA could not save update tracking: {error}"));
+            }
+            append_log("INFO", &format!("Installed NOVA balanced optimization preset in {instance_id}: {count} files"));
+            Ok(format!("Installed {count} compatible optimization mod file(s) for {game_version} ({loader})."))
+        }
+        Err(error) => {
+            for path in moved { let _ = fs::remove_file(path); }
+            Err(format!("Optimization preset was rolled back: {error}"))
+        }
+    }
+}
+
+#[tauri::command]
+fn create_prism_profile_with_optimization(
+    name: String,
+    minecraft_version: String,
+    loader: String,
+    loader_version: String,
+    optimization_preset: Option<String>,
+) -> Result<String, String> {
+    let preset = optimization_preset.unwrap_or_default();
+    if !preset.is_empty() && preset != "balanced" { return Err("Unknown optimization preset.".into()); }
+    if !preset.is_empty() && loader.eq_ignore_ascii_case("vanilla") {
+        return Err("Choose Fabric, Forge, NeoForge or Quilt to use the optimization preset.".into());
+    }
+    let profile_id = next_profile_id(&name)?;
+    let created = create_prism_profile(name, minecraft_version, loader, loader_version)?;
+    if preset.is_empty() { return Ok(created); }
+    match install_nova_optimization_pack(&profile_id, &preset) {
+        Ok(summary) => Ok(format!("{created} {summary}")),
+        Err(error) => {
+            if let Ok(instance) = safe_instance_dir(&profile_id) { let _ = fs::remove_dir_all(instance); }
+            Err(format!("Profile creation was rolled back because optimization setup failed: {error}"))
+        }
+    }
+}
+
+
+// NOVA_1_0_DOWNLOAD_UPDATE_MANAGER
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NovaTrackedMod {
+    instance_id: String,
+    project_id: String,
+    version_id: String,
+    version_number: String,
+    game_version: String,
+    loader: String,
+    filename: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NovaModrinthUpdate {
+    project_id: String,
+    title: String,
+    current_version: String,
+    latest_version: String,
+    filename: String,
+}
+
+fn nova_tracked_mods_path() -> Result<PathBuf, String> {
+    Ok(home_dir()?.join(".local/state/nova/modrinth/installed-mods.json"))
+}
+
+fn nova_load_tracked_mods() -> Result<Vec<NovaTrackedMod>, String> {
+    let path = nova_tracked_mods_path()?;
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Could not parse NOVA's Modrinth install registry: {e}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("Could not read NOVA's Modrinth install registry: {error}")),
+    }
+}
+
+fn nova_save_tracked_mods(records: &[NovaTrackedMod]) -> Result<(), String> {
+    let path = nova_tracked_mods_path()?;
+    let parent = path.parent().ok_or_else(|| "Could not determine Modrinth registry folder.".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Could not create Modrinth registry folder: {e}"))?;
+    let bytes = serde_json::to_vec_pretty(records).map_err(|e| format!("Could not serialize Modrinth registry: {e}"))?;
+    let temporary = parent.join(format!("installed-mods.{}.tmp", nova_timestamp_id()));
+    fs::write(&temporary, bytes).map_err(|e| format!("Could not write Modrinth registry: {e}"))?;
+    fs::rename(&temporary, &path).map_err(|e| {
+        let _ = fs::remove_file(&temporary);
+        format!("Could not finalize Modrinth registry: {e}")
+    })?;
+    Ok(())
+}
+
+fn nova_merge_tracked_mods(new_records: &[NovaTrackedMod]) -> Result<(), String> {
+    if new_records.is_empty() { return Ok(()); }
+    let mut records = nova_load_tracked_mods()?;
+    for new_record in new_records {
+        records.retain(|record| !(record.instance_id == new_record.instance_id && record.project_id == new_record.project_id));
+        records.push(new_record.clone());
+    }
+    nova_save_tracked_mods(&records)
+}
+
+fn nova_safe_jar_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename.len() <= 255
+        && filename.to_ascii_lowercase().ends_with(".jar")
+        && !filename.chars().any(|c| matches!(c, '/' | '\\' | '\n' | '\r' | '\0'))
+        && Path::new(filename).file_name().and_then(|v| v.to_str()) == Some(filename)
+}
+
+fn nova_record_version(ctx: &mut ModrinthInstallContext, version: &Value, outcome: &str) {
+    let Some(project_id) = version["project_id"].as_str() else { return; };
+    let Some(filename) = outcome.strip_prefix("Downloaded ") else { return; };
+    if !valid_modrinth_id(project_id) || !nova_safe_jar_filename(filename) { return; }
+    let record = NovaTrackedMod {
+        instance_id: ctx.instance_id.clone(),
+        project_id: project_id.to_string(),
+        version_id: version["id"].as_str().unwrap_or_default().to_string(),
+        version_number: version["version_number"].as_str().unwrap_or("unknown").to_string(),
+        game_version: ctx.game_version.clone(),
+        loader: ctx.loader.clone(),
+        filename: filename.to_string(),
+    };
+    if let Some(existing) = ctx.tracked.iter_mut().find(|r| r.project_id == record.project_id) {
+        *existing = record;
+    } else {
+        ctx.tracked.push(record);
+    }
+}
+
+#[tauri::command]
+fn get_modrinth_updates(instance_id: String) -> Result<Vec<NovaModrinthUpdate>, String> {
+    let instance = safe_instance_dir(&instance_id)?;
+    let (game_version, loader) = instance_game_details(&instance_id)?;
+    if loader == "vanilla" { return Ok(Vec::new()); }
+    let mods_dir = mods_dir_for(&instance);
+    let records = nova_load_tracked_mods()?;
+    let mut updates = Vec::new();
+    for record in records.into_iter().filter(|r| r.instance_id == instance_id) {
+        if record.game_version != game_version || record.loader != loader { continue; }
+        if !nova_safe_jar_filename(&record.filename) || !mods_dir.join(&record.filename).is_file() { continue; }
+        let latest = compatible_project_version(&record.project_id, &game_version, &loader)?;
+        let latest_id = latest["id"].as_str().unwrap_or_default();
+        if latest_id.is_empty() || latest_id == record.version_id { continue; }
+        let title = modrinth_get(&format!("/project/{}", record.project_id), &[])
+            .ok().and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|project| project["title"].as_str().map(str::to_string))
+            .unwrap_or_else(|| record.project_id.clone());
+        updates.push(NovaModrinthUpdate {
+            project_id: record.project_id,
+            title,
+            current_version: record.version_number,
+            latest_version: latest["version_number"].as_str().unwrap_or("unknown").to_string(),
+            filename: record.filename,
+        });
+    }
+    updates.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    Ok(updates)
+}
+
+#[tauri::command]
+fn update_modrinth_project(instance_id: String, project_id: String) -> Result<String, String> {
+    if !valid_modrinth_id(&project_id) { return Err("Invalid Modrinth project ID.".into()); }
+    let instance = safe_instance_dir(&instance_id)?;
+    let (game_version, loader) = instance_game_details(&instance_id)?;
+    if loader == "vanilla" { return Err("Mod updates require a mod-loader profile.".into()); }
+    let mut registry = nova_load_tracked_mods()?;
+    let current = registry.iter().find(|r| r.instance_id == instance_id && r.project_id == project_id)
+        .cloned().ok_or_else(|| "This mod was not installed or tracked by NOVA. Reinstall it through the Modrinth catalogue to enable update tracking.".to_string())?;
+    if current.game_version != game_version || current.loader != loader {
+        return Err("This profile's Minecraft version or loader differs from the tracked installation. Reinstall a compatible version before updating.".into());
+    }
+    if !nova_safe_jar_filename(&current.filename) {
+        return Err("The tracked filename is invalid; the update was blocked.".into());
+    }
+    let latest = compatible_project_version(&project_id, &game_version, &loader)?;
+    let latest_id = latest["id"].as_str().unwrap_or_default();
+    if latest_id.is_empty() { return Err("Modrinth did not return a valid version ID.".into()); }
+    if latest_id == current.version_id { return Ok(format!("{} is already up to date.", current.filename)); }
+
+    let token = nova_timestamp_id();
+    let stage_root = instance.join(format!(".nova-update-stage-{token}"));
+    let stage_mods = stage_root.join("mods");
+    let rollback_dir = stage_root.join("rollback");
+    fs::create_dir_all(&stage_mods).map_err(|e| format!("Could not prepare update staging folder: {e}"))?;
+    let mut context = ModrinthInstallContext {
+        mods_dir: stage_mods.clone(),
+        instance_id: instance_id.clone(),
+        game_version: game_version.clone(),
+        loader: loader.clone(),
+        seen_projects: HashSet::new(),
+        seen_versions: HashSet::new(),
+        installed: Vec::new(),
+        tracked: Vec::new(),
+    };
+    context.seen_projects.insert(project_id.clone());
+    if let Err(error) = install_modrinth_version(latest.clone(), &mut context, 0) {
+        let _ = fs::remove_dir_all(&stage_root);
+        return Err(format!("Update download failed; the installed mod was left unchanged: {error}"));
+    }
+    let new_records = context.tracked.clone();
+    if !new_records.iter().any(|r| r.project_id == project_id) {
+        let _ = fs::remove_dir_all(&stage_root);
+        return Err("The downloaded update did not contain trackable Modrinth project metadata. The installed mod was left unchanged.".into());
+    }
+    let mut new_files = Vec::new();
+    for entry in fs::read_dir(&stage_mods).map_err(|e| format!("Could not inspect staged update: {e}"))? {
+        let entry = entry.map_err(|e| format!("Could not inspect staged update file: {e}"))?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue; };
+        if !nova_safe_jar_filename(&name) { let _ = fs::remove_dir_all(&stage_root); return Err("The update contained an unsafe JAR filename.".into()); }
+        new_files.push(name);
+    }
+    if new_files.is_empty() { let _ = fs::remove_dir_all(&stage_root); return Err("The update did not produce any JAR files.".into()); }
+
+    let touched_projects: HashSet<String> = new_records.iter().map(|r| r.project_id.clone()).collect();
+    let old_records: Vec<NovaTrackedMod> = registry.iter().filter(|r| r.instance_id == instance_id && touched_projects.contains(&r.project_id)).cloned().collect();
+    let old_files: HashSet<String> = old_records.iter().map(|r| r.filename.clone()).collect();
+    if old_files.iter().any(|filename| !nova_safe_jar_filename(filename)) {
+        let _ = fs::remove_dir_all(&stage_root);
+        return Err("The local update registry contains an unsafe filename; no files were changed.".into());
+    }
+    let destination = mods_dir_for(&instance);
+    fs::create_dir_all(&destination).map_err(|e| format!("Could not access mods folder: {e}"))?;
+    for filename in &new_files {
+        if destination.join(filename).exists() && !old_files.contains(filename) {
+            let _ = fs::remove_dir_all(&stage_root);
+            return Err(format!("Update would overwrite an untracked file named '{filename}'. No files were changed."));
+        }
+    }
+
+    let mut backed_up = Vec::<String>::new();
+    let mut moved_new = Vec::<String>::new();
+    let commit = (|| -> Result<(), String> {
+        fs::create_dir_all(&rollback_dir).map_err(|e| format!("Could not prepare update rollback: {e}"))?;
+        for filename in &old_files {
+            let source = destination.join(filename);
+            if !source.exists() { continue; }
+            let metadata = fs::symlink_metadata(&source).map_err(|e| format!("Could not inspect old mod {filename}: {e}"))?;
+            if !metadata.file_type().is_file() { return Err(format!("Tracked mod '{filename}' is not a regular file; update stopped.")); }
+            fs::rename(&source, rollback_dir.join(filename)).map_err(|e| format!("Could not stage old mod {filename}: {e}"))?;
+            backed_up.push(filename.clone());
+        }
+        for filename in &new_files {
+            let from = stage_mods.join(filename);
+            let to = destination.join(filename);
+            fs::rename(&from, &to).map_err(|e| format!("Could not install updated mod {filename}: {e}"))?;
+            moved_new.push(filename.clone());
+        }
+        registry.retain(|r| !(r.instance_id == instance_id && touched_projects.contains(&r.project_id)));
+        registry.extend(new_records.clone());
+        nova_save_tracked_mods(&registry)?;
+        Ok(())
+    })();
+    if let Err(error) = commit {
+        for filename in &moved_new { let _ = fs::remove_file(destination.join(filename)); }
+        for filename in &backed_up { let _ = fs::rename(rollback_dir.join(filename), destination.join(filename)); }
+        let _ = fs::remove_dir_all(&stage_root);
+        return Err(format!("Update was rolled back; the previous mod files were restored: {error}"));
+    }
+    let _ = fs::remove_dir_all(&stage_root);
+    let title = modrinth_get(&format!("/project/{project_id}"), &[]).ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|project| project["title"].as_str().map(str::to_string))
+        .unwrap_or_else(|| project_id.clone());
+    append_log("INFO", &format!("Updated Modrinth mod {project_id} in profile {instance_id}"));
+    Ok(format!("Updated {title} to {} ({}) with compatible required dependencies.", latest["version_number"].as_str().unwrap_or("latest"), game_version))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1654,9 +2000,8 @@ pub fn run() {
             get_prism_instances, launch_prism_instance, get_minecraft_versions, get_loader_versions,
             create_prism_profile, search_modrinth_mods, install_modrinth_mod, get_installed_mods, toggle_mod, open_mods_folder,
             get_nova_logs, get_instance_log, write_nova_log,
-            search_modrinth_catalog, install_modrinth_catalog_item, get_instance_worlds, open_worlds_folder, import_world_archive,
-            search_curseforge_catalog, install_curseforge_catalog_item, get_curseforge_api_key_status, save_curseforge_api_key,
-            rename_prism_instance, open_prism_instance_folder, get_installed_content, toggle_installed_content, configure_prism_auto_close
+            search_modrinth_catalog, install_modrinth_catalog_item, get_modrinth_project_details, get_modrinth_project_versions, install_modrinth_project_version, get_instance_worlds, open_worlds_folder, import_world_archive,
+            rename_prism_instance, open_prism_instance_folder, get_installed_content, toggle_installed_content, uninstall_installed_content, configure_prism_auto_close, duplicate_prism_instance, backup_prism_instance, get_prism_backups, restore_prism_backup, get_nova_system_info, create_prism_profile_with_optimization, get_modrinth_updates, update_modrinth_project
         ])
         .run(tauri::generate_context!())
         .expect("error while running NOVA");
